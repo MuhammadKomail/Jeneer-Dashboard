@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import DataTable, { Column } from "@/components/table/DataTable";
 import toast from "react-hot-toast";
-import { ADDON_KEYS, ADDON_LABELS, AddonKey, normalizeAddons } from "@/utils/addons";
+import { ADDON_KEYS, ADDON_LABELS, AddonKey, isAdminRole, normalizeAddons } from "@/utils/addons";
 
 type ApiUser = {
   id: number;
@@ -15,6 +15,10 @@ type ApiUser = {
   site_name: string;
   company_id?: number | null;
   company_name?: string;
+  company_ids?: number[];
+  company_names?: string[];
+  site_ids?: number[];
+  site_names?: string[];
   is_active: boolean;
   is_current_user: boolean;
   created_at?: string;
@@ -73,9 +77,20 @@ type UserRow = {
   companyName: string;
   siteName: string;
   siteId: number | null;
+  companyIds: number[];
+  siteIds: number[];
+  accessLabel: string;
   isCurrentUser: boolean;
   addons: AddonKey[];
 };
+
+type RoleKind = "admin" | "manager" | "user";
+
+/** Admin: everything. Manager: one or more companies. Anyone else: one or more sites in one company. */
+function roleKind(role: string): RoleKind {
+  if (isAdminRole(role)) return "admin";
+  return String(role || "").trim().toLowerCase() === "manager" ? "manager" : "user";
+}
 
 export default function UserManagementPage() {
   const [query, setQuery] = useState("");
@@ -113,7 +128,8 @@ export default function UserManagementPage() {
   const [emailI, setEmailI] = useState("");
   const [roleI, setRoleI] = useState("");
   const [companyI, setCompanyI] = useState("");
-  const [siteI, setSiteI] = useState("");
+  const [sitesI, setSitesI] = useState<string[]>([]);
+  const [companiesI, setCompaniesI] = useState<string[]>([]);
   const [passwordI, setPasswordI] = useState("");
   const [addonsI, setAddonsI] = useState<AddonKey[]>([]);
 
@@ -182,6 +198,14 @@ export default function UserManagementPage() {
     companyName: String((u as any)?.company_name ?? ''),
     siteName: u.site_name || "",
     siteId: u.site_id ?? null,
+    companyIds: Array.isArray(u.company_ids) ? u.company_ids : [],
+    siteIds: Array.isArray(u.site_ids) ? u.site_ids : [],
+    accessLabel: (() => {
+      const kind = roleKind(u.role);
+      if (kind === "admin") return "All companies";
+      if (kind === "manager") return (u.company_names || []).join(", ") || String(u.company_name || "");
+      return (u.site_names || []).join(", ") || u.site_name || "";
+    })(),
     isCurrentUser: !!u.is_current_user,
     addons: normalizeAddons((u as any)?.addons),
   });
@@ -328,12 +352,11 @@ export default function UserManagementPage() {
         r.fullName.toLowerCase().includes(q) ||
         r.email.toLowerCase().includes(q) ||
         r.role.toLowerCase().includes(q) ||
-        r.siteName.toLowerCase().includes(q);
+        r.accessLabel.toLowerCase().includes(q);
       const matchesRole = !role || r.role.toLowerCase() === role.toLowerCase();
-      const matchesSite = !siteId || r.siteId === Number(siteId);
-      return matchesQ && matchesRole && matchesSite;
+      return matchesQ && matchesRole;
     });
-  }, [query, role, siteId, users]);
+  }, [query, role, users]);
 
   const columns: Column<UserRow>[] = useMemo(() => (
     [
@@ -341,7 +364,7 @@ export default function UserManagementPage() {
       { key: "fullName", header: "Full Name", className: "min-w-[200px]" },
       { key: "email", header: "Email", className: "min-w-[220px]" },
       { key: "role", header: "Role" },
-      { key: "siteName", header: "Site" },
+      { key: "accessLabel", header: "Company / Sites", className: "min-w-[200px]" },
       {
         key: "addons",
         header: "Add-ons",
@@ -385,7 +408,8 @@ export default function UserManagementPage() {
                   setEmailI(row.email);
                   setRoleI(row.role);
                   setCompanyI(row.companyId != null ? String(row.companyId) : '');
-                  setSiteI(row.siteId != null ? String(row.siteId) : '');
+                  setSitesI(row.siteIds.length ? row.siteIds.map(String) : row.siteId != null ? [String(row.siteId)] : []);
+                  setCompaniesI(row.companyIds.length ? row.companyIds.map(String) : row.companyId != null ? [String(row.companyId)] : []);
                   setPasswordI("");
                   setAddonsI(normalizeAddons(row.addons));
                   setEditOpen(true);
@@ -435,9 +459,101 @@ export default function UserManagementPage() {
     setEmailI('');
     setRoleI('');
     setCompanyI('');
-    setSiteI('');
+    setSitesI([]);
+    setCompaniesI([]);
     setPasswordI('');
     setAddonsI([]);
+  };
+
+  // Only admins may hand out the admin role.
+  const assignableRoles = isAdminRole(userRole) ? roles : roles.filter((r) => !isAdminRole(r.id) && !isAdminRole(r.name));
+
+  const roleKindI = roleKind(roleI);
+  const accessValid =
+    roleKindI === "admin" ||
+    (roleKindI === "manager" ? companiesI.length > 0 : sitesI.length > 0);
+
+  const accessBody = () => {
+    if (roleKindI === "manager") return { company_ids: companiesI.map(Number), site_ids: [] as number[] };
+    if (roleKindI === "user") return { company_ids: [] as number[], site_ids: sitesI.map(Number) };
+    return { company_ids: [] as number[], site_ids: [] as number[] };
+  };
+
+  const toggleIn = (list: string[], value: string) =>
+    list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
+
+  const renderAccessFields = () => {
+    if (!roleI) {
+      return <p className="sm:col-span-2 text-xs text-gray-500">Select a role to choose company and site access.</p>;
+    }
+    if (roleKindI === "admin") {
+      return <p className="sm:col-span-2 text-xs text-gray-500">Admins can access all companies and sites.</p>;
+    }
+    if (roleKindI === "manager") {
+      return (
+        <div className="sm:col-span-2 border rounded-md px-3 py-2">
+          <div className="text-sm font-medium text-gray-800 mb-1">Companies</div>
+          <p className="text-xs text-gray-500 mb-2">The manager can access every site of the selected companies.</p>
+          <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
+            {companies.map((c) => (
+              <label key={c.id} className="inline-flex items-center gap-2 text-sm text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={companiesI.includes(String(c.id))}
+                  onChange={() => setCompaniesI((prev) => toggleIn(prev, String(c.id)))}
+                />
+                {c.name}
+              </label>
+            ))}
+          </div>
+        </div>
+      );
+    }
+    return (
+      <>
+        <div className="sm:col-span-2">
+          <select
+            value={companyI}
+            onChange={(e) => {
+              setCompanyI(e.target.value);
+              setSitesI([]);
+            }}
+            className="w-full border rounded-md px-3 py-2 text-sm text-gray-700"
+          >
+            <option value="">Company</option>
+            {companies.map((c) => (
+              <option key={c.id} value={String(c.id)}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="sm:col-span-2 border rounded-md px-3 py-2">
+          <div className="text-sm font-medium text-gray-800 mb-1">Sites</div>
+          <p className="text-xs text-gray-500 mb-2">The user can access the selected sites of this company.</p>
+          {!companyI ? (
+            <p className="text-xs text-gray-400">Select a company first.</p>
+          ) : locationsLoading ? (
+            <p className="text-xs text-gray-400">Loading...</p>
+          ) : locations.length === 0 ? (
+            <p className="text-xs text-gray-400">This company has no sites.</p>
+          ) : (
+            <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
+              {locations.map((l) => (
+                <label key={l.id} className="inline-flex items-center gap-2 text-sm text-gray-700">
+                  <input
+                    type="checkbox"
+                    checked={sitesI.includes(String(l.id))}
+                    onChange={() => setSitesI((prev) => toggleIn(prev, String(l.id)))}
+                  />
+                  {l.location}
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      </>
+    );
   };
 
   const handleCreate = async () => {
@@ -445,13 +561,12 @@ export default function UserManagementPage() {
     setError(null);
     setSuccess(null);
     try {
-      const site_id = siteI ? Number(siteI) : undefined;
       const body = {
         username: (usernameI || `${firstNameI} ${lastNameI}`.trim()).trim(),
         email: emailI.trim(),
         fullName: `${firstNameI} ${lastNameI}`.trim(),
         role: roleI,
-        site_id: Number.isFinite(site_id as any) ? Number(site_id) : undefined,
+        ...accessBody(),
         password: passwordI,
         addons: addonsI,
       };
@@ -482,13 +597,12 @@ export default function UserManagementPage() {
     setError(null);
     setSuccess(null);
     try {
-      const site_id = siteI ? Number(siteI) : undefined;
       const body: any = {
         username: (usernameI || `${firstNameI} ${lastNameI}`.trim()).trim(),
         email: emailI.trim(),
         fullName: `${firstNameI} ${lastNameI}`.trim(),
         role: roleI,
-        site_id: Number.isFinite(site_id as any) ? Number(site_id) : undefined,
+        ...accessBody(),
         addons: addonsI,
       };
       if (passwordI.trim()) body.password = passwordI;
@@ -706,56 +820,14 @@ export default function UserManagementPage() {
                 <div>
                   <select value={roleI} onChange={(e)=>setRoleI(e.target.value)} className="w-full border rounded-md px-3 py-2 text-sm text-gray-700">
                     <option value="">Role</option>
-                    {roles.map((r) => (
+                    {assignableRoles.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name}
                       </option>
                     ))}
                   </select>
                 </div>
-                <div className="sm:col-span-2">
-                  <select
-                    value={companyI}
-                    onChange={(e) => {
-                      setCompanyI(e.target.value);
-                      setSiteI('');
-                    }}
-                    className="w-full border rounded-md px-3 py-2 text-sm text-gray-700"
-                  >
-                    <option value="">Company</option>
-                    {companies.map((c) => (
-                      <option key={c.id} value={String(c.id)}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <select
-                    value={siteI}
-                    onChange={(e)=>setSiteI(e.target.value)}
-                    className={`w-full border rounded-md px-3 py-2 text-sm text-gray-700 ${
-                      !companyI || locationsLoading ? "opacity-50 cursor-not-allowed" : ""
-                    }`}
-                    onMouseDown={(e) => {
-                      if (!companyI) {
-                        e.preventDefault();
-                        toast.error('Please select company first');
-                      }
-                      if (locationsLoading) {
-                        e.preventDefault();
-                      }
-                    }}
-                  >
-                    <option value="">Site</option>
-                    {locationsLoading && <option value="" disabled>Loading...</option>}
-                    {locations.map((l) => (
-                      <option key={l.id} value={String(l.id)}>
-                        {l.location}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {renderAccessFields()}
                 <div className="sm:col-span-2">
                   <input value={passwordI} onChange={(e)=>setPasswordI(e.target.value)} placeholder="Password" type="password" className="w-full border rounded-md px-3 py-2 text-sm" />
                 </div>
@@ -784,7 +856,7 @@ export default function UserManagementPage() {
                 <button
                   className="w-full inline-flex items-center justify-center px-4 py-2 rounded-md bg-[#3BA049] hover:bg-[#33913F] text-white text-sm"
                   onClick={handleCreate}
-                  disabled={busy || !emailI.trim() || !roleI.trim() || !passwordI.trim() || !siteI.trim()}
+                  disabled={busy || !emailI.trim() || !roleI.trim() || !passwordI.trim() || !accessValid}
                 >
                   {busy ? 'Saving...' : 'Create User'}
                 </button>
@@ -826,57 +898,14 @@ export default function UserManagementPage() {
                 <div>
                   <select value={roleI} onChange={(e)=>setRoleI(e.target.value)} className="w-full border rounded-md px-3 py-2 text-sm text-gray-700">
                     <option value="">Role</option>
-                    {roles.map((r) => (
+                    {assignableRoles.map((r) => (
                       <option key={r.id} value={r.id}>
                         {r.name}
                       </option>
                     ))}
                   </select>
                 </div>
-                <div className="sm:col-span-2">
-                  <select
-                    value={companyI}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setCompanyI(next);
-                      setSiteI('');
-                    }}
-                    className="w-full border rounded-md px-3 py-2 text-sm text-gray-700"
-                  >
-                    <option value="">Company</option>
-                    {companies.map((c) => (
-                      <option key={c.id} value={String(c.id)}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <select
-                    value={siteI}
-                    onChange={(e)=>setSiteI(e.target.value)}
-                    className={`w-full border rounded-md px-3 py-2 text-sm text-gray-700 ${
-                      !companyI || locationsLoading ? "opacity-50 cursor-not-allowed" : ""
-                    }`}
-                    onMouseDown={(e) => {
-                      if (!companyI) {
-                        e.preventDefault();
-                        toast.error('Please select company first');
-                      }
-                      if (locationsLoading) {
-                        e.preventDefault();
-                      }
-                    }}
-                  >
-                    <option value="">Site</option>
-                    {locationsLoading && <option value="" disabled>Loading...</option>}
-                    {locations.map((l) => (
-                      <option key={l.id} value={String(l.id)}>
-                        {l.location}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {renderAccessFields()}
                 <div className="sm:col-span-2">
                   <input value={passwordI} onChange={(e)=>setPasswordI(e.target.value)} placeholder="New Password (optional)" type="password" className="w-full border rounded-md px-3 py-2 text-sm" />
                 </div>
@@ -905,7 +934,7 @@ export default function UserManagementPage() {
                 <button
                   className="w-full inline-flex items-center justify-center px-4 py-2 rounded-md bg-[#3BA049] hover:bg-[#33913F] text-white text-sm"
                   onClick={handleUpdate}
-                  disabled={busy || !emailI.trim() || !roleI.trim() || !siteI.trim()}
+                  disabled={busy || !emailI.trim() || !roleI.trim() || !accessValid}
                 >
                   {busy ? 'Saving...' : 'Save Changes'}
                 </button>
